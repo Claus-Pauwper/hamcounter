@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#1a3c6e">
 <title>NL Pig Kill Tracker</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%B7%3C/text%3E%3C/svg%3E">
 <style>
@@ -15,13 +16,12 @@
     box-sizing: border-box;
   }
 
-  /* Custom visible scrollbar for Firefox */
   html {
     scrollbar-width: auto;
     scrollbar-color: var(--star-yellow) rgba(0, 0, 0, 0.3);
+    -webkit-text-size-adjust: 100%;
   }
 
-  /* Custom visible scrollbar for Chrome, Safari, Edge */
   ::-webkit-scrollbar {
     width: 14px;
   }
@@ -45,19 +45,34 @@
     padding: 0;
     background-color: var(--bg-blue);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
-    padding-top: 70px; /* leaves room for the fixed info window */
-    padding-bottom: 30px; /* leaves room for the visit counter */
     overflow-x: hidden;
+  }
+
+  /* Provides the scroll height. The canvas only draws what is visible. */
+  #spacer {
+    width: 1px;
+    height: 100vh;
+  }
+
+  #dot-canvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    display: block;
+    cursor: pointer;
   }
 
   #info-window {
     position: fixed;
-    top: 16px;
+    top: calc(env(safe-area-inset-top, 0px) + 12px);
     left: 50%;
     transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100% - 24px);
     background: rgba(255, 255, 255, 0.92);
     color: #1a3c6e;
     padding: 10px 22px;
@@ -69,18 +84,11 @@
     text-align: center;
     z-index: 10;
     letter-spacing: 0.3px;
-    white-space: nowrap;
-  }
-
-  #dot-canvas {
-    display: block;
-    margin: 0 auto;
-    cursor: pointer;
   }
 
   #visit-counter {
     position: fixed;
-    bottom: 4px;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 6px);
     left: 50%;
     transform: translateX(-50%);
     font-family: "Courier New", Courier, monospace;
@@ -92,139 +100,211 @@
     background: rgba(0, 0, 0, 0.3);
     padding: 2px 10px;
     border-radius: 12px;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  @media (max-width: 480px) {
+    #info-window {
+      font-size: 13px;
+      padding: 8px 14px;
+      letter-spacing: 0;
+    }
   }
 </style>
 </head>
 <body>
 
-<div id="info-window">NL pig kill 2025 daily average: 38483</div>
+<div id="info-window"></div>
 
+<div id="spacer"></div>
 <canvas id="dot-canvas"></canvas>
 
 <div id="visit-counter">visits: <span id="visit-count">--</span></div>
 
 <script>
   /* =========================================================
-     The daily average number below also controls how many
-     dots are drawn in the grid.
+     DAILY AVERAGE (also controls how many dots are drawn)
+     Source: RVO slaughter statistics, large Dutch pig slaughterhouses.
+     9.91 million pigs in Jan-Sep 2026 / 273 days = ~36,300 per day.
      ========================================================= */
-  const DAILY_NUMBER = 38483;
+  const YEAR = 2026;
+  const DAILY_NUMBER = 36300;
+
+  document.getElementById("info-window").textContent =
+    "NL pig kill " + YEAR + " daily average: " + DAILY_NUMBER;
 
   /* =========================================================
-     DOT GRID (RASTER)
+     DOT GRID (virtualized canvas)
+     Only the visible rows are drawn, so memory use stays small
+     and sharp rendering works on high-DPI phones.
      ========================================================= */
-  const CELL_SIZE = 16; // size of each grid cell in px
+  const CELL_SIZE = 16;
+  const TOP_GAP = 12; // gap between info window and first row
 
   const canvas = document.getElementById("dot-canvas");
   const ctx = canvas.getContext("2d");
+  const spacer = document.getElementById("spacer");
+  const infoWindow = document.getElementById("info-window");
+
+  const starred = new Set();
 
   let COLS = 1;
   let ROWS = 1;
-  const starred = new Set();
+  let vw = 0;
+  let vh = 0;
+  let dpr = 1;
+  let leftOffset = 0;
+  let topOffset = 70;
+  let pigSprite = null;
+  let starSprite = null;
+  let renderQueued = false;
 
-  const PIG_FONT = `${Math.round(CELL_SIZE * 0.95)}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
-
-  function drawDot(x, y) {
-    const cx = x + CELL_SIZE / 2;
-    const cy = y + CELL_SIZE / 2;
-    ctx.font = PIG_FONT;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("🐷", cx, cy);
+  function makeSprite(drawFn) {
+    const size = Math.ceil(CELL_SIZE * dpr);
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const cx = c.getContext("2d");
+    drawFn(cx, size);
+    return c;
   }
 
-  function drawStar(x, y) {
-    const cx = x + CELL_SIZE / 2;
-    const cy = y + CELL_SIZE / 2;
-    const outerR = CELL_SIZE * 0.5;
-    const innerR = CELL_SIZE * 0.2;
-    const spikes = 5;
-    let rot = (Math.PI / 2) * 3;
-    const step = Math.PI / spikes;
+  function buildSprites() {
+    pigSprite = makeSprite((cx, size) => {
+      cx.font = `${Math.round(size * 0.95)}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+      cx.textAlign = "center";
+      cx.textBaseline = "middle";
+      cx.fillText("🐷", size / 2, size / 2);
+    });
 
-    ctx.beginPath();
-    ctx.moveTo(cx, cy - outerR);
-    for (let i = 0; i < spikes; i++) {
-      let sx = cx + Math.cos(rot) * outerR;
-      let sy = cy + Math.sin(rot) * outerR;
-      ctx.lineTo(sx, sy);
-      rot += step;
+    starSprite = makeSprite((cx, size) => {
+      const mid = size / 2;
+      const outerR = size * 0.5;
+      const innerR = size * 0.2;
+      const spikes = 5;
+      const step = Math.PI / spikes;
+      let rot = (Math.PI / 2) * 3;
 
-      sx = cx + Math.cos(rot) * innerR;
-      sy = cy + Math.sin(rot) * innerR;
-      ctx.lineTo(sx, sy);
-      rot += step;
-    }
-    ctx.lineTo(cx, cy - outerR);
-    ctx.closePath();
-    ctx.fillStyle = "#ffdd55";
-    ctx.fill();
+      cx.beginPath();
+      cx.moveTo(mid, mid - outerR);
+      for (let i = 0; i < spikes; i++) {
+        cx.lineTo(mid + Math.cos(rot) * outerR, mid + Math.sin(rot) * outerR);
+        rot += step;
+        cx.lineTo(mid + Math.cos(rot) * innerR, mid + Math.sin(rot) * innerR);
+        rot += step;
+      }
+      cx.closePath();
+      cx.fillStyle = "#ffdd55";
+      cx.fill();
+    });
   }
 
-  function cellCoords(index) {
-    const col = index % COLS;
-    const row = Math.floor(index / COLS);
-    return { x: col * CELL_SIZE, y: row * CELL_SIZE };
-  }
+  function render() {
+    renderQueued = false;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
 
-  function drawCell(index) {
-    const { x, y } = cellCoords(index);
-    ctx.clearRect(x, y, CELL_SIZE, CELL_SIZE);
-    if (starred.has(index)) {
-      drawStar(x, y);
-    } else {
-      drawDot(x, y);
-    }
-  }
+    const scrollY = window.scrollY || window.pageYOffset || 0;
+    const firstRow = Math.max(0, Math.floor((scrollY - topOffset) / CELL_SIZE));
+    const lastRow = Math.min(ROWS - 1, Math.floor((scrollY + vh - topOffset) / CELL_SIZE));
 
-  function renderAll(count) {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    for (let i = 0; i < count; i++) {
-      if (starred.has(i)) {
-        const { x, y } = cellCoords(i);
-        drawStar(x, y);
-      } else {
-        const { x, y } = cellCoords(i);
-        drawDot(x, y);
+    for (let r = firstRow; r <= lastRow; r++) {
+      const y = Math.round((topOffset + r * CELL_SIZE - scrollY) * dpr) / dpr;
+      for (let c = 0; c < COLS; c++) {
+        const index = r * COLS + c;
+        if (index >= DAILY_NUMBER) return;
+        const x = leftOffset + c * CELL_SIZE;
+        ctx.drawImage(starred.has(index) ? starSprite : pigSprite, x, y, CELL_SIZE, CELL_SIZE);
       }
     }
   }
 
-  function buildGrid(count, resetStarred = true) {
-    COLS = Math.max(1, Math.floor(window.innerWidth / CELL_SIZE));
-    ROWS = Math.ceil(count / COLS);
-
-    canvas.width = COLS * CELL_SIZE;
-    canvas.height = ROWS * CELL_SIZE;
-
-    if (resetStarred) {
-      starred.clear();
+  function requestRender() {
+    if (!renderQueued) {
+      renderQueued = true;
+      requestAnimationFrame(render);
     }
-    renderAll(count);
   }
 
-  canvas.addEventListener("mousemove", (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const x = (e.clientX - rect.left) * (canvas.width / rect.width);
-    const y = (e.clientY - rect.top) * (canvas.height / rect.height);
-    const col = Math.floor(x / CELL_SIZE);
-    const row = Math.floor(y / CELL_SIZE);
-    const index = row * COLS + col;
+  function layout() {
+    vw = document.documentElement.clientWidth;
+    vh = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 3);
 
-    if (index >= 0 && index < DAILY_NUMBER && !starred.has(index)) {
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    canvas.style.width = vw + "px";
+    canvas.style.height = vh + "px";
+
+    COLS = Math.max(1, Math.floor(vw / CELL_SIZE));
+    ROWS = Math.ceil(DAILY_NUMBER / COLS);
+    leftOffset = Math.floor((vw - COLS * CELL_SIZE) / 2);
+    topOffset = Math.ceil(infoWindow.getBoundingClientRect().bottom + TOP_GAP);
+
+    spacer.style.height = (topOffset + ROWS * CELL_SIZE + 48) + "px";
+
+    buildSprites();
+    render();
+  }
+
+  function indexFromPoint(clientX, clientY) {
+    const scrollY = window.scrollY || window.pageYOffset || 0;
+    const col = Math.floor((clientX - leftOffset) / CELL_SIZE);
+    const row = Math.floor((clientY + scrollY - topOffset) / CELL_SIZE);
+    if (col < 0 || col >= COLS || row < 0) return -1;
+    const index = row * COLS + col;
+    return index < DAILY_NUMBER ? index : -1;
+  }
+
+  function starIndex(index) {
+    if (index >= 0 && index < DAILY_NUMBER) starred.add(index);
+  }
+
+  // Mouse: star dots on hover
+  canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse") return;
+    const index = indexFromPoint(e.clientX, e.clientY);
+    if (index >= 0 && !starred.has(index)) {
       starred.add(index);
-      drawCell(index);
+      requestRender();
     }
   });
 
-  buildGrid(DAILY_NUMBER);
+  // Touch and click: star a small cluster around the tap point
+  // (click does not fire while scrolling, so swiping stays smooth)
+  canvas.addEventListener("click", (e) => {
+    const radius = e.pointerType === "mouse" ? 0 : 1;
+    const scrollY = window.scrollY || window.pageYOffset || 0;
+    const col = Math.floor((e.clientX - leftOffset) / CELL_SIZE);
+    const row = Math.floor((e.clientY + scrollY - topOffset) / CELL_SIZE);
 
-  let resizeTimer;
-  window.addEventListener("resize", () => {
-    clearTimeout(resizeTimer);
-    // Preserves starred state across window resizes
-    resizeTimer = setTimeout(() => buildGrid(DAILY_NUMBER, false), 200);
+    for (let dr = -radius; dr <= radius; dr++) {
+      for (let dc = -radius; dc <= radius; dc++) {
+        const c = col + dc;
+        const r = row + dr;
+        if (c < 0 || c >= COLS || r < 0) continue;
+        starIndex(r * COLS + c);
+      }
+    }
+    requestRender();
   });
+
+  window.addEventListener("scroll", requestRender, { passive: true });
+
+  let layoutQueued = false;
+  function requestLayout() {
+    if (layoutQueued) return;
+    layoutQueued = true;
+    requestAnimationFrame(() => {
+      layoutQueued = false;
+      layout();
+    });
+  }
+  window.addEventListener("resize", requestLayout);
+  window.addEventListener("orientationchange", requestLayout);
+
+  layout();
 
   /* =========================================================
      VISIT COUNTER
@@ -232,20 +312,22 @@
   const COUNTER_KEY = "nl_pig_tracker_visits";
 
   function updateVisitCount() {
-    let localVisits = parseInt(localStorage.getItem(COUNTER_KEY) || "0", 10) + 1;
-    localStorage.setItem(COUNTER_KEY, localVisits);
+    const out = document.getElementById("visit-count");
+    let localVisits = 1;
+
+    // localStorage can throw in private browsing on some mobile browsers
+    try {
+      localVisits = parseInt(localStorage.getItem(COUNTER_KEY) || "0", 10) + 1;
+      localStorage.setItem(COUNTER_KEY, localVisits);
+    } catch (err) {}
 
     fetch("https://api.counterapi.dev/v1/nl-pig-kill-tracker/visits/up")
       .then((res) => res.json())
       .then((data) => {
-        if (data && data.count) {
-          document.getElementById("visit-count").textContent = data.count;
-        } else {
-          document.getElementById("visit-count").textContent = localVisits;
-        }
+        out.textContent = data && data.count ? data.count : localVisits;
       })
       .catch(() => {
-        document.getElementById("visit-count").textContent = localVisits;
+        out.textContent = localVisits;
       });
   }
 
